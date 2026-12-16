@@ -29,6 +29,26 @@ int main() {
 
     std::cout << "Socket bound to port 8080\n";
 
+    if (listen(serverSocket, 5) == -1) {
+    std::cerr << "Listen failed\n";
+    close(serverSocket);
+    return 1;
+}
+
+std::cout << "Waiting for connections...\n";
+
+int clientSocket = accept(serverSocket, nullptr, nullptr);
+
+if (clientSocket == -1) {
+    std::cerr << "Connection failed\n";
+    close(serverSocket);
+    return 1;
+}
+
+std::cout << "Client connected\n";
+
+close(clientSocket);
+
     close(serverSocket);
     return 0;
 }
