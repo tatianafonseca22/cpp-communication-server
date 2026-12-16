@@ -30,25 +30,46 @@ int main() {
     std::cout << "Socket bound to port 8080\n";
 
     if (listen(serverSocket, 5) == -1) {
-    std::cerr << "Listen failed\n";
+        std::cerr << "Listen failed\n";
+        close(serverSocket);
+        return 1;
+    }
+
+    std::cout << "Waiting for connections...\n";
+
+    int clientSocket = accept(serverSocket, nullptr, nullptr);
+
+    if (clientSocket == -1) {
+        std::cerr << "Connection failed\n";
+        close(serverSocket);
+        return 1;
+    }
+
+    std::cout << "Client connected\n";
+
+    char buffer[1024] = {};
+
+    ssize_t bytesReceived = recv(clientSocket, buffer,
+                                 sizeof(buffer) - 1, 0);
+
+    if (bytesReceived > 0) {
+        std::cout << "Client: " << buffer << std::endl;
+
+        const char response[] = "Message received\n";
+
+        if (send(clientSocket, response,
+                 sizeof(response) - 1, MSG_NOSIGNAL) == -1) {
+            std::cerr << "Send failed\n";
+        }
+
+    } else if (bytesReceived == 0) {
+        std::cout << "Client disconnected\n";
+    } else {
+        std::cerr << "Receive failed\n";
+    }
+
+    close(clientSocket);
     close(serverSocket);
-    return 1;
-}
 
-std::cout << "Waiting for connections...\n";
-
-int clientSocket = accept(serverSocket, nullptr, nullptr);
-
-if (clientSocket == -1) {
-    std::cerr << "Connection failed\n";
-    close(serverSocket);
-    return 1;
-}
-
-std::cout << "Client connected\n";
-
-close(clientSocket);
-
-    close(serverSocket);
     return 0;
 }
