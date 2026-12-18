@@ -1,3 +1,4 @@
+
 #include <iostream>
 #include <string>
 #include <sys/socket.h>
@@ -38,7 +39,10 @@ int main() {
     std::cout << "Connected to server\n";
     std::cout << "Type 'exit' to disconnect\n";
 
-    while (true) {
+    std::string pendingData;
+    bool connected = true;
+
+    while (connected) {
         std::string message;
 
         std::cout << "Enter message: ";
@@ -55,36 +59,72 @@ int main() {
             continue;
         }
 
-        ssize_t bytesSent = send(clientSocket,
-                                 message.c_str(),
-                                 message.size(),
-                                 MSG_NOSIGNAL);
+        message += '\n';
 
-        if (bytesSent == -1) {
-            std::cerr << "Send failed\n";
+        size_t totalSent = 0;
+
+        while (totalSent < message.size()) {
+            ssize_t bytesSent = send(
+                clientSocket,
+                message.data() + totalSent,
+                message.size() - totalSent,
+                MSG_NOSIGNAL
+            );
+
+            if (bytesSent <= 0) {
+                std::cerr << "Send failed\n";
+                connected = false;
+                break;
+            }
+
+            totalSent += bytesSent;
+        }
+
+        if (!connected) {
             break;
         }
 
-        std::cout << "Bytes sent: " << bytesSent << std::endl;
+        std::cout << "Bytes sent: " << totalSent << std::endl;
 
-        char buffer[1024] = {};
+        size_t position;
 
-        ssize_t bytesReceived = recv(clientSocket,
-                                     buffer,
-                                     sizeof(buffer) - 1,
-                                     0);
+        while ((position = pendingData.find('\n'))
+               == std::string::npos) {
 
-        if (bytesReceived > 0) {
-            std::cout << "Server: " << buffer << std::endl;
+            char buffer[1024];
 
-        } else if (bytesReceived == 0) {
-            std::cout << "Server disconnected\n";
-            break;
+            ssize_t bytesReceived = recv(
+                clientSocket,
+                buffer,
+                sizeof(buffer),
+                0
+            );
 
-        } else {
-            std::cerr << "Receive failed\n";
+            if (bytesReceived > 0) {
+                pendingData.append(buffer, bytesReceived);
+
+            } else if (bytesReceived == 0) {
+                std::cout << "Server disconnected\n";
+                connected = false;
+                break;
+
+            } else {
+                std::cerr << "Receive failed\n";
+                connected = false;
+                break;
+            }
+        }
+
+        if (!connected) {
             break;
         }
+
+        std::string response =
+            pendingData.substr(0, position);
+
+        pendingData.erase(0, position + 1);
+
+        std::cout << "Server: " << response << std::endl;
     }
 
     close(clientSocket);
