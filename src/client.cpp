@@ -54,6 +54,21 @@ int main() {
 
     std::cout << "Bytes sent: " << bytesSent << std::endl;
 
+    char buffer[1024] = {};
+
+ssize_t bytesReceived = recv(clientSocket,
+                             buffer,
+                             sizeof(buffer) - 1,
+                             0);
+
+if (bytesReceived > 0) {
+    std::cout << "Server: " << buffer << std::endl;
+} else if (bytesReceived == 0) {
+    std::cout << "Server disconnected\n";
+} else {
+    std::cerr << "Receive failed\n";
+}
+
     close(clientSocket);
 
     return 0;
