@@ -16,6 +16,7 @@ int main() {
     std::cout << "Client socket created\n";
 
     sockaddr_in serverAddress{};
+
     serverAddress.sin_family = AF_INET;
     serverAddress.sin_port = htons(8080);
 
@@ -35,41 +36,60 @@ int main() {
     }
 
     std::cout << "Connected to server\n";
+    std::cout << "Type 'exit' to disconnect\n";
 
-    std::string message;
+    while (true) {
+        std::string message;
 
-    std::cout << "Enter message: ";
-    std::getline(std::cin, message);
+        std::cout << "Enter message: ";
 
-    ssize_t bytesSent = send(clientSocket,
-                             message.c_str(),
-                             message.size(),
-                             MSG_NOSIGNAL);
+        if (!std::getline(std::cin, message)) {
+            break;
+        }
 
-    if (bytesSent == -1) {
-        std::cerr << "Send failed\n";
-        close(clientSocket);
-        return 1;
+        if (message == "exit") {
+            break;
+        }
+
+        if (message.empty()) {
+            continue;
+        }
+
+        ssize_t bytesSent = send(clientSocket,
+                                 message.c_str(),
+                                 message.size(),
+                                 MSG_NOSIGNAL);
+
+        if (bytesSent == -1) {
+            std::cerr << "Send failed\n";
+            break;
+        }
+
+        std::cout << "Bytes sent: " << bytesSent << std::endl;
+
+        char buffer[1024] = {};
+
+        ssize_t bytesReceived = recv(clientSocket,
+                                     buffer,
+                                     sizeof(buffer) - 1,
+                                     0);
+
+        if (bytesReceived > 0) {
+            std::cout << "Server: " << buffer << std::endl;
+
+        } else if (bytesReceived == 0) {
+            std::cout << "Server disconnected\n";
+            break;
+
+        } else {
+            std::cerr << "Receive failed\n";
+            break;
+        }
     }
 
-    std::cout << "Bytes sent: " << bytesSent << std::endl;
-
-    char buffer[1024] = {};
-
-ssize_t bytesReceived = recv(clientSocket,
-                             buffer,
-                             sizeof(buffer) - 1,
-                             0);
-
-if (bytesReceived > 0) {
-    std::cout << "Server: " << buffer << std::endl;
-} else if (bytesReceived == 0) {
-    std::cout << "Server disconnected\n";
-} else {
-    std::cerr << "Receive failed\n";
-}
-
     close(clientSocket);
+
+    std::cout << "Connection closed\n";
 
     return 0;
 }
