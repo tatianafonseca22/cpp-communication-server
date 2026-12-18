@@ -1,4 +1,6 @@
+
 #include <iostream>
+#include <string>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <netinet/in.h>
@@ -47,23 +49,56 @@ int main() {
 
     std::cout << "Client connected\n";
 
-    while (true) {
-        char buffer[1024] = {};
+    std::string pendingData;
+    bool connected = true;
+
+    while (connected) {
+        char buffer[1024];
 
         ssize_t bytesReceived = recv(clientSocket,
                                      buffer,
-                                     sizeof(buffer) - 1,
+                                     sizeof(buffer),
                                      0);
 
         if (bytesReceived > 0) {
-            std::cout << "Client: " << buffer << std::endl;
+            pendingData.append(buffer, bytesReceived);
 
-            const char response[] = "Message received\n";
+            size_t position;
 
-            if (send(clientSocket, response,
-                     sizeof(response) - 1, MSG_NOSIGNAL) == -1) {
-                std::cerr << "Send failed\n";
-                break;
+            while ((position = pendingData.find('\n'))
+                   != std::string::npos) {
+
+                std::string message =
+                    pendingData.substr(0, position);
+
+                pendingData.erase(0, position + 1);
+
+                std::cout << "Client: " << message << std::endl;
+
+                const std::string response = "Message received\n";
+
+                size_t totalSent = 0;
+
+                while (totalSent < response.size()) {
+                    ssize_t bytesSent = send(
+                        clientSocket,
+                        response.data() + totalSent,
+                        response.size() - totalSent,
+                        MSG_NOSIGNAL
+                    );
+
+                    if (bytesSent <= 0) {
+                        std::cerr << "Send failed\n";
+                        connected = false;
+                        break;
+                    }
+
+                    totalSent += bytesSent;
+                }
+
+                if (!connected) {
+                    break;
+                }
             }
 
         } else if (bytesReceived == 0) {
