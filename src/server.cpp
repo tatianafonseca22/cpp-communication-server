@@ -47,25 +47,33 @@ int main() {
 
     std::cout << "Client connected\n";
 
-    char buffer[1024] = {};
+    while (true) {
+        char buffer[1024] = {};
 
-    ssize_t bytesReceived = recv(clientSocket, buffer,
-                                 sizeof(buffer) - 1, 0);
+        ssize_t bytesReceived = recv(clientSocket,
+                                     buffer,
+                                     sizeof(buffer) - 1,
+                                     0);
 
-    if (bytesReceived > 0) {
-        std::cout << "Client: " << buffer << std::endl;
+        if (bytesReceived > 0) {
+            std::cout << "Client: " << buffer << std::endl;
 
-        const char response[] = "Message received\n";
+            const char response[] = "Message received\n";
 
-        if (send(clientSocket, response,
-                 sizeof(response) - 1, MSG_NOSIGNAL) == -1) {
-            std::cerr << "Send failed\n";
+            if (send(clientSocket, response,
+                     sizeof(response) - 1, MSG_NOSIGNAL) == -1) {
+                std::cerr << "Send failed\n";
+                break;
+            }
+
+        } else if (bytesReceived == 0) {
+            std::cout << "Client disconnected\n";
+            break;
+
+        } else {
+            std::cerr << "Receive failed\n";
+            break;
         }
-
-    } else if (bytesReceived == 0) {
-        std::cout << "Client disconnected\n";
-    } else {
-        std::cerr << "Receive failed\n";
     }
 
     close(clientSocket);
