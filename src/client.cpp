@@ -1,4 +1,5 @@
 #include <iostream>
+#include <string>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <netinet/in.h>
@@ -34,6 +35,24 @@ int main() {
     }
 
     std::cout << "Connected to server\n";
+
+    std::string message;
+
+    std::cout << "Enter message: ";
+    std::getline(std::cin, message);
+
+    ssize_t bytesSent = send(clientSocket,
+                             message.c_str(),
+                             message.size(),
+                             MSG_NOSIGNAL);
+
+    if (bytesSent == -1) {
+        std::cerr << "Send failed\n";
+        close(clientSocket);
+        return 1;
+    }
+
+    std::cout << "Bytes sent: " << bytesSent << std::endl;
 
     close(clientSocket);
 
