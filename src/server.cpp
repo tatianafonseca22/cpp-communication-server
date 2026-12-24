@@ -1,4 +1,3 @@
-
 #include <iostream>
 #include <string>
 #include <sys/socket.h>
@@ -37,81 +36,83 @@ int main() {
         return 1;
     }
 
-    std::cout << "Waiting for connections...\n";
+    while (true) {
+        std::cout << "Waiting for connections...\n";
 
-    int clientSocket = accept(serverSocket, nullptr, nullptr);
+        int clientSocket = accept(serverSocket, nullptr, nullptr);
 
-    if (clientSocket == -1) {
-        std::cerr << "Connection failed\n";
-        close(serverSocket);
-        return 1;
-    }
-
-    std::cout << "Client connected\n";
-
-    std::string pendingData;
-    bool connected = true;
-
-    while (connected) {
-        char buffer[1024];
-
-        ssize_t bytesReceived = recv(clientSocket,
-                                     buffer,
-                                     sizeof(buffer),
-                                     0);
-
-        if (bytesReceived > 0) {
-            pendingData.append(buffer, bytesReceived);
-
-            size_t position;
-
-            while ((position = pendingData.find('\n'))
-                   != std::string::npos) {
-
-                std::string message =
-                    pendingData.substr(0, position);
-
-                pendingData.erase(0, position + 1);
-
-                std::cout << "Client: " << message << std::endl;
-
-                const std::string response = "Message received\n";
-
-                size_t totalSent = 0;
-
-                while (totalSent < response.size()) {
-                    ssize_t bytesSent = send(
-                        clientSocket,
-                        response.data() + totalSent,
-                        response.size() - totalSent,
-                        MSG_NOSIGNAL
-                    );
-
-                    if (bytesSent <= 0) {
-                        std::cerr << "Send failed\n";
-                        connected = false;
-                        break;
-                    }
-
-                    totalSent += bytesSent;
-                }
-
-                if (!connected) {
-                    break;
-                }
-            }
-
-        } else if (bytesReceived == 0) {
-            std::cout << "Client disconnected\n";
-            break;
-
-        } else {
-            std::cerr << "Receive failed\n";
+        if (clientSocket == -1) {
+            std::cerr << "Connection failed\n";
             break;
         }
+
+        std::cout << "Client connected\n";
+
+        std::string pendingData;
+        bool connected = true;
+
+        while (connected) {
+            char buffer[1024];
+
+            ssize_t bytesReceived = recv(clientSocket,
+                                         buffer,
+                                         sizeof(buffer),
+                                         0);
+
+            if (bytesReceived > 0) {
+                pendingData.append(buffer, bytesReceived);
+
+                size_t position;
+
+                while ((position = pendingData.find('\n'))
+                       != std::string::npos) {
+
+                    std::string message =
+                        pendingData.substr(0, position);
+
+                    pendingData.erase(0, position + 1);
+
+                    std::cout << "Client: " << message << std::endl;
+
+                    const std::string response = "Message received\n";
+
+                    size_t totalSent = 0;
+
+                    while (totalSent < response.size()) {
+                        ssize_t bytesSent = send(
+                            clientSocket,
+                            response.data() + totalSent,
+                            response.size() - totalSent,
+                            MSG_NOSIGNAL
+                        );
+
+                        if (bytesSent <= 0) {
+                            std::cerr << "Send failed\n";
+                            connected = false;
+                            break;
+                        }
+
+                        totalSent += bytesSent;
+                    }
+
+                    if (!connected) {
+                        break;
+                    }
+                }
+
+            } else if (bytesReceived == 0) {
+                std::cout << "Client disconnected\n";
+                break;
+
+            } else {
+                std::cerr << "Receive failed\n";
+                break;
+            }
+        }
+
+        close(clientSocket);
     }
 
-    close(clientSocket);
     close(serverSocket);
 
     return 0;
