@@ -2,12 +2,26 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <mutex>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <netinet/in.h>
 
+std::mutex consoleMutex;
+
+void logMessage(const std::string& message) {
+    std::lock_guard<std::mutex> lock(consoleMutex);
+    std::cout << message << std::endl;
+}
+
+void logError(const std::string& message) {
+    std::lock_guard<std::mutex> lock(consoleMutex);
+    std::cerr << message << std::endl;
+}
+
 void handleClient(int clientSocket) {
-    std::cout << "Client connected: " << clientSocket << std::endl;
+    logMessage("Client connected: " +
+               std::to_string(clientSocket));
 
     std::string pendingData;
     bool connected = true;
@@ -35,8 +49,9 @@ void handleClient(int clientSocket) {
 
                 pendingData.erase(0, position + 1);
 
-                std::cout << "Client " << clientSocket
-                          << ": " << message << std::endl;
+                logMessage("Client " +
+                           std::to_string(clientSocket) +
+                           ": " + message);
 
                 const std::string response = "Message received\n";
 
@@ -51,7 +66,7 @@ void handleClient(int clientSocket) {
                     );
 
                     if (bytesSent <= 0) {
-                        std::cerr << "Send failed\n";
+                        logError("Send failed");
                         connected = false;
                         break;
                     }
@@ -65,12 +80,12 @@ void handleClient(int clientSocket) {
             }
 
         } else if (bytesReceived == 0) {
-            std::cout << "Client disconnected: "
-                      << clientSocket << std::endl;
+            logMessage("Client disconnected: " +
+                       std::to_string(clientSocket));
             break;
 
         } else {
-            std::cerr << "Receive failed\n";
+            logError("Receive failed");
             break;
         }
     }
@@ -82,11 +97,11 @@ int main() {
     int serverSocket = socket(AF_INET, SOCK_STREAM, 0);
 
     if (serverSocket == -1) {
-        std::cerr << "Failed to create socket\n";
+        logError("Failed to create socket");
         return 1;
     }
 
-    std::cout << "Socket created\n";
+    logMessage("Socket created");
 
     sockaddr_in serverAddress{};
 
@@ -97,21 +112,21 @@ int main() {
     if (bind(serverSocket,
              reinterpret_cast<sockaddr*>(&serverAddress),
              sizeof(serverAddress)) == -1) {
-        std::cerr << "Bind failed\n";
+        logError("Bind failed");
         close(serverSocket);
         return 1;
     }
 
-    std::cout << "Socket bound to port 8080\n";
+    logMessage("Socket bound to port 8080");
 
     if (listen(serverSocket, 5) == -1) {
-        std::cerr << "Listen failed\n";
+        logError("Listen failed");
         close(serverSocket);
         return 1;
     }
 
     while (true) {
-        std::cout << "Waiting for connections...\n";
+        logMessage("Waiting for connections...");
 
         int clientSocket = accept(
             serverSocket,
@@ -120,7 +135,7 @@ int main() {
         );
 
         if (clientSocket == -1) {
-            std::cerr << "Connection failed\n";
+            logError("Connection failed");
             break;
         }
 
