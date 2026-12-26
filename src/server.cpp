@@ -3,9 +3,22 @@
 #include <string>
 #include <thread>
 #include <mutex>
+#include <vector>
+#include <atomic>
+#include <memory>
+#include <csignal>
+#include <cerrno>
+#include <exception>
+
 #include <sys/socket.h>
+#include <sys/signalfd.h>
 #include <unistd.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+
+constexpr int PORT = 8080;
+constexpr int MAX_CLIENTS = 32;
 
 std::mutex consoleMutex;
 
@@ -18,6 +31,44 @@ void logError(const std::string& message) {
     std::lock_guard<std::mutex> lock(consoleMutex);
     std::cerr << message << std::endl;
 }
+
+// RAII socket wrapper
+class Socket {
+private:
+    int fd;
+
+public:
+    explicit Socket(int descriptor) : fd(descriptor) {}
+
+    ~Socket() {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+
+    int get() const {
+        return fd;
+    }
+
+    void shutdownConnection() const {
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+        }
+    }
+};
+
+// Stores the resources associated with one client
+struct ClientWorker {
+    Socket socket;
+    std::atomic<bool> finished{false};
+    std::thread worker;
+
+    explicit ClientWorker(int descriptor)
+        : socket(descriptor) {}
+};
 
 void handleClient(int clientSocket) {
     logMessage("Client connected: " +
@@ -84,67 +135,247 @@ void handleClient(int clientSocket) {
                        std::to_string(clientSocket));
             break;
 
+        } else if (errno == EINTR) {
+            continue;
+
         } else {
             logError("Receive failed");
             break;
         }
     }
+}
 
-    close(clientSocket);
+// Join completed threads and release their sockets
+void cleanupFinishedClients(
+    std::vector<std::unique_ptr<ClientWorker>>& clients
+) {
+    auto it = clients.begin();
+
+    while (it != clients.end()) {
+        if ((*it)->finished.load()) {
+
+            if ((*it)->worker.joinable()) {
+                (*it)->worker.join();
+            }
+
+            it = clients.erase(it);
+
+        } else {
+            ++it;
+        }
+    }
+}
+
+// Interrupt client connections and join all workers
+void shutdownClients(
+    std::vector<std::unique_ptr<ClientWorker>>& clients
+) {
+    logMessage("Shutting down client connections...");
+
+    for (auto& client : clients) {
+        client->socket.shutdownConnection();
+    }
+
+    for (auto& client : clients) {
+        if (client->worker.joinable()) {
+            client->worker.join();
+        }
+    }
+
+    clients.clear();
+
+    logMessage("All client resources released");
 }
 
 int main() {
-    int serverSocket = socket(AF_INET, SOCK_STREAM, 0);
+    // Block termination signals before creating worker threads
+    sigset_t signals;
 
-    if (serverSocket == -1) {
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+
+    if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
+        logError("Failed to configure signals");
+        return 1;
+    }
+
+    // Receive termination signals through a file descriptor
+    Socket signalFd(signalfd(
+        -1,
+        &signals,
+        SFD_NONBLOCK | SFD_CLOEXEC
+    ));
+
+    if (signalFd.get() == -1) {
+        logError("Failed to create signal descriptor");
+        return 1;
+    }
+
+    Socket serverSocket(socket(
+        AF_INET,
+        SOCK_STREAM | SOCK_NONBLOCK,
+        0
+    ));
+
+    if (serverSocket.get() == -1) {
         logError("Failed to create socket");
         return 1;
     }
 
     logMessage("Socket created");
 
+    int reuseAddress = 1;
+
+    if (setsockopt(
+        serverSocket.get(),
+        SOL_SOCKET,
+        SO_REUSEADDR,
+        &reuseAddress,
+        sizeof(reuseAddress)
+    ) == -1) {
+        logError("Failed to configure socket options");
+        return 1;
+    }
+
     sockaddr_in serverAddress{};
 
     serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(8080);
+    serverAddress.sin_port = htons(PORT);
     serverAddress.sin_addr.s_addr = INADDR_ANY;
 
-    if (bind(serverSocket,
-             reinterpret_cast<sockaddr*>(&serverAddress),
-             sizeof(serverAddress)) == -1) {
+    if (bind(
+        serverSocket.get(),
+        reinterpret_cast<sockaddr*>(&serverAddress),
+        sizeof(serverAddress)
+    ) == -1) {
         logError("Bind failed");
-        close(serverSocket);
         return 1;
     }
 
-    logMessage("Socket bound to port 8080");
+    logMessage("Socket bound to port " +
+               std::to_string(PORT));
 
-    if (listen(serverSocket, 5) == -1) {
+    if (listen(serverSocket.get(), MAX_CLIENTS) == -1) {
         logError("Listen failed");
-        close(serverSocket);
         return 1;
     }
+
+    std::vector<std::unique_ptr<ClientWorker>> clients;
+
+    clients.reserve(MAX_CLIENTS);
+
+    logMessage("Server running");
+    logMessage("Maximum clients: " +
+               std::to_string(MAX_CLIENTS));
+    logMessage("Press Ctrl+C to stop the server");
+
+    pollfd descriptors[2]{};
+
+    descriptors[0].fd = serverSocket.get();
+    descriptors[0].events = POLLIN;
+
+    descriptors[1].fd = signalFd.get();
+    descriptors[1].events = POLLIN;
+
+    int exitCode = 0;
 
     while (true) {
-        logMessage("Waiting for connections...");
+        cleanupFinishedClients(clients);
 
-        int clientSocket = accept(
-            serverSocket,
-            nullptr,
-            nullptr
-        );
+        int ready = poll(descriptors, 2, 250);
 
-        if (clientSocket == -1) {
-            logError("Connection failed");
+        if (ready == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            logError("Poll failed");
+            exitCode = 1;
             break;
         }
 
-        std::thread clientThread(handleClient, clientSocket);
+        // Check for shutdown before accepting new clients
+        if (descriptors[1].revents & POLLIN) {
+            logMessage("Shutdown requested");
+            break;
+        }
 
-        clientThread.detach();
+        if ((descriptors[0].revents |
+             descriptors[1].revents) &
+            (POLLERR | POLLHUP | POLLNVAL)) {
+
+            logError("Descriptor error");
+            exitCode = 1;
+            break;
+        }
+
+        if (descriptors[0].revents & POLLIN) {
+
+            int clientSocket = accept(
+                serverSocket.get(),
+                nullptr,
+                nullptr
+            );
+
+            if (clientSocket == -1) {
+                if (errno == EAGAIN ||
+                    errno == EWOULDBLOCK ||
+                    errno == EINTR) {
+                    continue;
+                }
+
+                logError("Connection failed");
+                continue;
+            }
+
+            cleanupFinishedClients(clients);
+
+            if (clients.size() >= MAX_CLIENTS) {
+                logMessage("Client rejected: server full");
+                close(clientSocket);
+                continue;
+            }
+
+            std::unique_ptr<ClientWorker> client;
+
+            try {
+                client = std::make_unique<ClientWorker>(
+                    clientSocket
+                );
+            } catch (const std::exception&) {
+                close(clientSocket);
+                logError("Failed to allocate client resources");
+                continue;
+            }
+
+            ClientWorker* worker = client.get();
+
+            try {
+                worker->worker = std::thread([worker]() {
+                    try {
+                        handleClient(worker->socket.get());
+                    } catch (const std::exception& error) {
+                        logError(error.what());
+                    } catch (...) {
+                        logError("Unexpected worker error");
+                    }
+
+                    worker->finished.store(true);
+                });
+
+            } catch (const std::exception&) {
+                logError("Failed to create client thread");
+                continue;
+            }
+
+            clients.push_back(std::move(client));
+        }
     }
 
-    close(serverSocket);
+    shutdownClients(clients);
 
-    return 0;
+    logMessage("Server stopped successfully");
+
+    return exitCode;
 }
