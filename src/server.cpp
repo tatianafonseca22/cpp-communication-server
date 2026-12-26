@@ -9,15 +9,17 @@
 #include <csignal>
 #include <cerrno>
 #include <exception>
-
+#include <utility>
 #include <sys/socket.h>
 #include <sys/signalfd.h>
 #include <unistd.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <poll.h>
 #include <pthread.h>
 
-constexpr int PORT = 8080;
+constexpr int TCP_PORT = 8080;
+constexpr int UDP_PORT = 8081;
 constexpr int MAX_CLIENTS = 32;
 
 std::mutex consoleMutex;
@@ -60,7 +62,7 @@ public:
     }
 };
 
-// Stores the resources associated with one client
+// Resources associated with one TCP client
 struct ClientWorker {
     Socket socket;
     std::atomic<bool> finished{false};
@@ -70,8 +72,9 @@ struct ClientWorker {
         : socket(descriptor) {}
 };
 
+// Handle a persistent TCP connection
 void handleClient(int clientSocket) {
-    logMessage("Client connected: " +
+    logMessage("TCP client connected: " +
                std::to_string(clientSocket));
 
     std::string pendingData;
@@ -100,11 +103,14 @@ void handleClient(int clientSocket) {
 
                 pendingData.erase(0, position + 1);
 
-                logMessage("Client " +
-                           std::to_string(clientSocket) +
-                           ": " + message);
+                logMessage(
+                    "TCP client " +
+                    std::to_string(clientSocket) +
+                    ": " + message
+                );
 
-                const std::string response = "Message received\n";
+                const std::string response =
+                    "Message received\n";
 
                 size_t totalSent = 0;
 
@@ -131,8 +137,10 @@ void handleClient(int clientSocket) {
             }
 
         } else if (bytesReceived == 0) {
-            logMessage("Client disconnected: " +
-                       std::to_string(clientSocket));
+            logMessage(
+                "TCP client disconnected: " +
+                std::to_string(clientSocket)
+            );
             break;
 
         } else if (errno == EINTR) {
@@ -145,7 +153,65 @@ void handleClient(int clientSocket) {
     }
 }
 
-// Join completed threads and release their sockets
+// Receive a UDP telemetry datagram
+void handleUdpDatagram(int udpSocket) {
+    char buffer[1024];
+
+    sockaddr_in senderAddress{};
+    socklen_t senderLength = sizeof(senderAddress);
+
+    ssize_t bytesReceived = recvfrom(
+        udpSocket,
+        buffer,
+        sizeof(buffer),
+        MSG_TRUNC,
+        reinterpret_cast<sockaddr*>(&senderAddress),
+        &senderLength
+    );
+
+    if (bytesReceived == -1) {
+        if (errno != EAGAIN &&
+            errno != EWOULDBLOCK &&
+            errno != EINTR) {
+
+            logError("UDP receive failed");
+        }
+
+        return;
+    }
+
+    if (bytesReceived > static_cast<ssize_t>(sizeof(buffer))) {
+        logError("UDP datagram exceeds maximum size");
+        return;
+    }
+
+    char senderIP[INET_ADDRSTRLEN];
+
+    if (inet_ntop(
+        AF_INET,
+        &senderAddress.sin_addr,
+        senderIP,
+        sizeof(senderIP)
+    ) == nullptr) {
+        logError("Failed to identify UDP sender");
+        return;
+    }
+
+    int senderPort = ntohs(senderAddress.sin_port);
+
+    std::string message(buffer, bytesReceived);
+
+    logMessage(
+        "UDP telemetry from " +
+        std::string(senderIP) +
+        ":" +
+        std::to_string(senderPort) +
+        " -> " +
+        message
+    );
+}
+
+// Join completed TCP workers and release sockets
 void cleanupFinishedClients(
     std::vector<std::unique_ptr<ClientWorker>>& clients
 ) {
@@ -153,7 +219,6 @@ void cleanupFinishedClients(
 
     while (it != clients.end()) {
         if ((*it)->finished.load()) {
-
             if ((*it)->worker.joinable()) {
                 (*it)->worker.join();
             }
@@ -166,11 +231,11 @@ void cleanupFinishedClients(
     }
 }
 
-// Interrupt client connections and join all workers
+// Interrupt TCP connections and join workers
 void shutdownClients(
     std::vector<std::unique_ptr<ClientWorker>>& clients
 ) {
-    logMessage("Shutting down client connections...");
+    logMessage("Shutting down TCP client connections...");
 
     for (auto& client : clients) {
         client->socket.shutdownConnection();
@@ -188,42 +253,42 @@ void shutdownClients(
 }
 
 int main() {
-    // Block termination signals before creating worker threads
+    // Block termination signals before creating threads
     sigset_t signals;
 
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
 
-    if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) {
+    if (pthread_sigmask(
+        SIG_BLOCK, &signals, nullptr
+    ) != 0) {
         logError("Failed to configure signals");
         return 1;
     }
 
-    // Receive termination signals through a file descriptor
-    Socket signalFd(signalfd(
-        -1,
-        &signals,
-        SFD_NONBLOCK | SFD_CLOEXEC
-    ));
+    Socket signalFd(
+        signalfd(
+            -1,
+            &signals,
+            SFD_NONBLOCK | SFD_CLOEXEC
+        )
+    );
 
     if (signalFd.get() == -1) {
         logError("Failed to create signal descriptor");
         return 1;
     }
 
-    Socket serverSocket(socket(
-        AF_INET,
-        SOCK_STREAM | SOCK_NONBLOCK,
-        0
-    ));
+    // Create TCP socket
+    Socket serverSocket(
+        socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0)
+    );
 
     if (serverSocket.get() == -1) {
-        logError("Failed to create socket");
+        logError("Failed to create TCP socket");
         return 1;
     }
-
-    logMessage("Socket created");
 
     int reuseAddress = 1;
 
@@ -234,14 +299,14 @@ int main() {
         &reuseAddress,
         sizeof(reuseAddress)
     ) == -1) {
-        logError("Failed to configure socket options");
+        logError("Failed to configure TCP socket");
         return 1;
     }
 
     sockaddr_in serverAddress{};
 
     serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(PORT);
+    serverAddress.sin_port = htons(TCP_PORT);
     serverAddress.sin_addr.s_addr = INADDR_ANY;
 
     if (bind(
@@ -249,15 +314,37 @@ int main() {
         reinterpret_cast<sockaddr*>(&serverAddress),
         sizeof(serverAddress)
     ) == -1) {
-        logError("Bind failed");
+        logError("TCP bind failed");
         return 1;
     }
 
-    logMessage("Socket bound to port " +
-               std::to_string(PORT));
-
     if (listen(serverSocket.get(), MAX_CLIENTS) == -1) {
-        logError("Listen failed");
+        logError("TCP listen failed");
+        return 1;
+    }
+
+    // Create UDP socket
+    Socket udpSocket(
+        socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0)
+    );
+
+    if (udpSocket.get() == -1) {
+        logError("Failed to create UDP socket");
+        return 1;
+    }
+
+    sockaddr_in udpAddress{};
+
+    udpAddress.sin_family = AF_INET;
+    udpAddress.sin_port = htons(UDP_PORT);
+    udpAddress.sin_addr.s_addr = INADDR_ANY;
+
+    if (bind(
+        udpSocket.get(),
+        reinterpret_cast<sockaddr*>(&udpAddress),
+        sizeof(udpAddress)
+    ) == -1) {
+        logError("UDP bind failed");
         return 1;
     }
 
@@ -265,12 +352,27 @@ int main() {
 
     clients.reserve(MAX_CLIENTS);
 
-    logMessage("Server running");
-    logMessage("Maximum clients: " +
-               std::to_string(MAX_CLIENTS));
+    logMessage("Communication server running");
+
+    logMessage(
+        "TCP listening on port " +
+        std::to_string(TCP_PORT)
+    );
+
+    logMessage(
+        "UDP listening on port " +
+        std::to_string(UDP_PORT)
+    );
+
+    logMessage(
+        "Maximum TCP clients: " +
+        std::to_string(MAX_CLIENTS)
+    );
+
     logMessage("Press Ctrl+C to stop the server");
 
-    pollfd descriptors[2]{};
+    // Monitor TCP, termination signals and UDP
+    pollfd descriptors[3]{};
 
     descriptors[0].fd = serverSocket.get();
     descriptors[0].events = POLLIN;
@@ -278,12 +380,15 @@ int main() {
     descriptors[1].fd = signalFd.get();
     descriptors[1].events = POLLIN;
 
+    descriptors[2].fd = udpSocket.get();
+    descriptors[2].events = POLLIN;
+
     int exitCode = 0;
 
     while (true) {
         cleanupFinishedClients(clients);
 
-        int ready = poll(descriptors, 2, 250);
+        int ready = poll(descriptors, 3, 250);
 
         if (ready == -1) {
             if (errno == EINTR) {
@@ -295,14 +400,15 @@ int main() {
             break;
         }
 
-        // Check for shutdown before accepting new clients
+        // Prioritize shutdown
         if (descriptors[1].revents & POLLIN) {
             logMessage("Shutdown requested");
             break;
         }
 
         if ((descriptors[0].revents |
-             descriptors[1].revents) &
+             descriptors[1].revents |
+             descriptors[2].revents) &
             (POLLERR | POLLHUP | POLLNVAL)) {
 
             logError("Descriptor error");
@@ -310,8 +416,13 @@ int main() {
             break;
         }
 
-        if (descriptors[0].revents & POLLIN) {
+        // Receive UDP telemetry
+        if (descriptors[2].revents & POLLIN) {
+            handleUdpDatagram(udpSocket.get());
+        }
 
+        // Accept incoming TCP connections
+        if (descriptors[0].revents & POLLIN) {
             int clientSocket = accept(
                 serverSocket.get(),
                 nullptr,
@@ -325,14 +436,14 @@ int main() {
                     continue;
                 }
 
-                logError("Connection failed");
+                logError("TCP connection failed");
                 continue;
             }
 
             cleanupFinishedClients(clients);
 
             if (clients.size() >= MAX_CLIENTS) {
-                logMessage("Client rejected: server full");
+                logMessage("TCP client rejected: server full");
                 close(clientSocket);
                 continue;
             }
@@ -343,6 +454,7 @@ int main() {
                 client = std::make_unique<ClientWorker>(
                     clientSocket
                 );
+
             } catch (const std::exception&) {
                 close(clientSocket);
                 logError("Failed to allocate client resources");
@@ -355,8 +467,10 @@ int main() {
                 worker->worker = std::thread([worker]() {
                     try {
                         handleClient(worker->socket.get());
+
                     } catch (const std::exception& error) {
                         logError(error.what());
+
                     } catch (...) {
                         logError("Unexpected worker error");
                     }
@@ -375,7 +489,11 @@ int main() {
 
     shutdownClients(clients);
 
-    logMessage("Server stopped successfully");
+    if (exitCode == 0) {
+        logMessage("Server stopped successfully");
+    } else {
+        logError("Server stopped due to an error");
+    }
 
     return exitCode;
 }
