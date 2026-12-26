@@ -1,50 +1,157 @@
 
 #include <iostream>
 #include <string>
+#include <thread>
+#include <chrono>
+#include <algorithm>
+#include <cerrno>
 #include <sys/socket.h>
-#include <unistd.h>
-#include <netinet/in.h>
 #include <arpa/inet.h>
+#include <unistd.h>
 
-int main() {
+constexpr int PORT = 8080;
+constexpr int INITIAL_RETRY_DELAY = 1;
+constexpr int MAX_RETRY_DELAY = 30;
+
+const std::string SERVER_IP = "127.0.0.1";
+
+// Create a socket and connect to the server
+int connectToServer() {
     int clientSocket = socket(AF_INET, SOCK_STREAM, 0);
 
     if (clientSocket == -1) {
-        std::cerr << "Failed to create socket\n";
-        return 1;
+        return -1;
     }
-
-    std::cout << "Client socket created\n";
 
     sockaddr_in serverAddress{};
 
     serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(8080);
+    serverAddress.sin_port = htons(PORT);
 
-    if (inet_pton(AF_INET, "127.0.0.1",
-                  &serverAddress.sin_addr) != 1) {
-        std::cerr << "Invalid server address\n";
+    if (inet_pton(
+        AF_INET,
+        SERVER_IP.c_str(),
+        &serverAddress.sin_addr
+    ) != 1) {
         close(clientSocket);
-        return 1;
+        return -1;
     }
 
-    if (connect(clientSocket,
-                reinterpret_cast<sockaddr*>(&serverAddress),
-                sizeof(serverAddress)) == -1) {
-        std::cerr << "Connection failed\n";
+    if (connect(
+        clientSocket,
+        reinterpret_cast<sockaddr*>(&serverAddress),
+        sizeof(serverAddress)
+    ) == -1) {
         close(clientSocket);
-        return 1;
+        return -1;
     }
 
-    std::cout << "Connected to server\n";
-    std::cout << "Type 'exit' to disconnect\n";
+    return clientSocket;
+}
 
+// Retry connections using exponential backoff
+int reconnectToServer() {
+    int retryDelay = INITIAL_RETRY_DELAY;
+
+    while (true) {
+        std::cout << "Connecting to server...\n";
+
+        int clientSocket = connectToServer();
+
+        if (clientSocket != -1) {
+            std::cout << "Connected to server\n";
+            return clientSocket;
+        }
+
+        std::cout << "Connection failed. Retrying in "
+                  << retryDelay << " seconds...\n";
+
+        std::this_thread::sleep_for(
+            std::chrono::seconds(retryDelay)
+        );
+
+        retryDelay = std::min(
+            retryDelay * 2,
+            MAX_RETRY_DELAY
+        );
+    }
+}
+
+// Send a complete TCP message
+bool sendMessage(
+    int clientSocket,
+    const std::string& message
+) {
+    size_t totalSent = 0;
+
+    while (totalSent < message.size()) {
+        ssize_t bytesSent = send(
+            clientSocket,
+            message.data() + totalSent,
+            message.size() - totalSent,
+            MSG_NOSIGNAL
+        );
+
+        if (bytesSent == -1 && errno == EINTR) {
+            continue;
+        }
+
+        if (bytesSent <= 0) {
+            return false;
+        }
+
+        totalSent += bytesSent;
+    }
+
+    return true;
+}
+
+// Receive a complete acknowledgment
+bool receiveResponse(
+    int clientSocket,
+    std::string& pendingData,
+    std::string& response
+) {
+    size_t position;
+
+    while ((position = pendingData.find('\n'))
+           == std::string::npos) {
+
+        char buffer[1024];
+
+        ssize_t bytesReceived = recv(
+            clientSocket,
+            buffer,
+            sizeof(buffer),
+            0
+        );
+
+        if (bytesReceived == -1 && errno == EINTR) {
+            continue;
+        }
+
+        if (bytesReceived <= 0) {
+            return false;
+        }
+
+        pendingData.append(buffer, bytesReceived);
+    }
+
+    response = pendingData.substr(0, position);
+    pendingData.erase(0, position + 1);
+
+    return true;
+}
+
+int main() {
+    int clientSocket = reconnectToServer();
+
+    std::string message;
     std::string pendingData;
-    bool connected = true;
 
-    while (connected) {
-        std::string message;
+    std::cout << "Type exit to quit\n";
 
+    while (true) {
         std::cout << "Enter message: ";
 
         if (!std::getline(std::cin, message)) {
@@ -61,75 +168,35 @@ int main() {
 
         message += '\n';
 
-        size_t totalSent = 0;
+        std::string response;
 
-        while (totalSent < message.size()) {
-            ssize_t bytesSent = send(
+        if (!sendMessage(clientSocket, message) ||
+            !receiveResponse(
                 clientSocket,
-                message.data() + totalSent,
-                message.size() - totalSent,
-                MSG_NOSIGNAL
-            );
+                pendingData,
+                response
+            )) {
 
-            if (bytesSent <= 0) {
-                std::cerr << "Send failed\n";
-                connected = false;
-                break;
-            }
+            std::cerr << "Connection lost\n";
+            std::cerr << "Message delivery unconfirmed\n";
 
-            totalSent += bytesSent;
+            close(clientSocket);
+            pendingData.clear();
+
+            clientSocket = reconnectToServer();
+
+            std::cout << "Communication restored\n";
+
+            continue;
         }
 
-        if (!connected) {
-            break;
-        }
-
-        std::cout << "Bytes sent: " << totalSent << std::endl;
-
-        size_t position;
-
-        while ((position = pendingData.find('\n'))
-               == std::string::npos) {
-
-            char buffer[1024];
-
-            ssize_t bytesReceived = recv(
-                clientSocket,
-                buffer,
-                sizeof(buffer),
-                0
-            );
-
-            if (bytesReceived > 0) {
-                pendingData.append(buffer, bytesReceived);
-
-            } else if (bytesReceived == 0) {
-                std::cout << "Server disconnected\n";
-                connected = false;
-                break;
-
-            } else {
-                std::cerr << "Receive failed\n";
-                connected = false;
-                break;
-            }
-        }
-
-        if (!connected) {
-            break;
-        }
-
-        std::string response =
-            pendingData.substr(0, position);
-
-        pendingData.erase(0, position + 1);
-
-        std::cout << "Server: " << response << std::endl;
+        std::cout << "Server response: "
+                  << response << std::endl;
     }
 
     close(clientSocket);
 
-    std::cout << "Connection closed\n";
+    std::cout << "Client stopped\n";
 
     return 0;
 }
