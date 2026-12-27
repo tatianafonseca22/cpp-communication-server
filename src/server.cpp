@@ -1,4 +1,3 @@
-
 #include <iostream>
 #include <string>
 #include <thread>
@@ -17,12 +16,17 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <pthread.h>
+#include <unordered_set>
+#include "protocol.hpp"
 
 constexpr int TCP_PORT = 8080;
 constexpr int UDP_PORT = 8081;
 constexpr int MAX_CLIENTS = 32;
 
 std::mutex consoleMutex;
+
+std::unordered_set<std::string> processedMessages;
+std::mutex processedMessagesMutex;
 
 void logMessage(const std::string& message) {
     std::lock_guard<std::mutex> lock(consoleMutex);
@@ -103,14 +107,37 @@ void handleClient(int clientSocket) {
 
                 pendingData.erase(0, position + 1);
 
-                logMessage(
-                    "TCP client " +
-                    std::to_string(clientSocket) +
-                    ": " + message
-                );
+                std::string messageId;
+                std::string content;
 
+                // Validate the incoming message
+                if (!Protocol::parseMessage(message, messageId, content)) {
+                    logError("Invalid message format");
+                    connected = false;
+                    break;
+                }
+
+                // Check for duplicate messages
+                {
+                    std::lock_guard<std::mutex> lock(processedMessagesMutex);
+
+                    bool isNewMessage =
+                        processedMessages.insert(messageId).second;
+
+                    if (isNewMessage) {
+                        logMessage(
+                            "TCP client " +
+                            std::to_string(clientSocket) +
+                            " [" + messageId + "]: " + content
+                        );
+                    } else {
+                        logMessage("Duplicate message ignored: " + messageId);
+                    }
+                }
+
+                // Acknowledge new and duplicate messages
                 const std::string response =
-                    "Message received\n";
+                    Protocol::createAcknowledgment(messageId);
 
                 size_t totalSent = 0;
 
@@ -121,6 +148,10 @@ void handleClient(int clientSocket) {
                         response.size() - totalSent,
                         MSG_NOSIGNAL
                     );
+
+                    if (bytesSent == -1 && errno == EINTR) {
+                        continue;
+                    }
 
                     if (bytesSent <= 0) {
                         logError("Send failed");
