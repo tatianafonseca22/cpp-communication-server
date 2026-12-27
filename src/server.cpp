@@ -16,7 +16,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <pthread.h>
-#include <unordered_set>
+#include "database.hpp"
 #include "protocol.hpp"
 
 constexpr int TCP_PORT = 8080;
@@ -25,8 +25,6 @@ constexpr int MAX_CLIENTS = 32;
 
 std::mutex consoleMutex;
 
-std::unordered_set<std::string> processedMessages;
-std::mutex processedMessagesMutex;
 
 void logMessage(const std::string& message) {
     std::lock_guard<std::mutex> lock(consoleMutex);
@@ -77,7 +75,7 @@ struct ClientWorker {
 };
 
 // Handle a persistent TCP connection
-void handleClient(int clientSocket) {
+void handleClient(int clientSocket, Database& database) {
     logMessage("TCP client connected: " +
                std::to_string(clientSocket));
 
@@ -117,22 +115,22 @@ void handleClient(int clientSocket) {
                     break;
                 }
 
-                // Check for duplicate messages
-                {
-                    std::lock_guard<std::mutex> lock(processedMessagesMutex);
+                // Persist the message before acknowledging it
+                MessageResult result = database.storeMessage(messageId, content);
 
-                    bool isNewMessage =
-                        processedMessages.insert(messageId).second;
-
-                    if (isNewMessage) {
-                        logMessage(
-                            "TCP client " +
-                            std::to_string(clientSocket) +
-                            " [" + messageId + "]: " + content
-                        );
+                if (result == MessageResult::Stored) {
+                    logMessage("TCP client " + std::to_string(clientSocket) +
+                               " [" + messageId + "]: " + content);
+                } else if (result == MessageResult::Duplicate) {
+                    logMessage("Duplicate message ignored: " + messageId);
+                } else {
+                    if (result == MessageResult::Conflict) {
+                        logError("Message ID conflict: " + messageId);
                     } else {
-                        logMessage("Duplicate message ignored: " + messageId);
+                        logError("Database operation failed: " + messageId);
                     }
+                    connected = false;
+                    break;
                 }
 
                 // Acknowledge new and duplicate messages
@@ -379,6 +377,14 @@ int main() {
         return 1;
     }
 
+    std::unique_ptr<Database> database;
+    try {
+        database = std::make_unique<Database>("messages.db");
+    } catch (const std::exception& error) {
+        logError(error.what());
+        return 1;
+    }
+
     std::vector<std::unique_ptr<ClientWorker>> clients;
 
     clients.reserve(MAX_CLIENTS);
@@ -495,9 +501,9 @@ int main() {
             ClientWorker* worker = client.get();
 
             try {
-                worker->worker = std::thread([worker]() {
+                worker->worker = std::thread([worker, &database]() {
                     try {
-                        handleClient(worker->socket.get());
+                        handleClient(worker->socket.get(), *database);
 
                     } catch (const std::exception& error) {
                         logError(error.what());
