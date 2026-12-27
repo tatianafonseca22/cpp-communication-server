@@ -1,4 +1,3 @@
-
 #include <iostream>
 #include <string>
 #include <thread>
@@ -8,6 +7,8 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+
+#include "protocol.hpp"
 
 constexpr int PORT = 8080;
 constexpr int INITIAL_RETRY_DELAY = 1;
@@ -28,20 +29,15 @@ int connectToServer() {
     serverAddress.sin_family = AF_INET;
     serverAddress.sin_port = htons(PORT);
 
-    if (inet_pton(
-        AF_INET,
-        SERVER_IP.c_str(),
-        &serverAddress.sin_addr
-    ) != 1) {
+    if (inet_pton(AF_INET, SERVER_IP.c_str(),
+                  &serverAddress.sin_addr) != 1) {
         close(clientSocket);
         return -1;
     }
 
-    if (connect(
-        clientSocket,
-        reinterpret_cast<sockaddr*>(&serverAddress),
-        sizeof(serverAddress)
-    ) == -1) {
+    if (connect(clientSocket,
+                reinterpret_cast<sockaddr*>(&serverAddress),
+                sizeof(serverAddress)) == -1) {
         close(clientSocket);
         return -1;
     }
@@ -71,17 +67,14 @@ int reconnectToServer() {
         );
 
         retryDelay = std::min(
-            retryDelay * 2,
-            MAX_RETRY_DELAY
+            retryDelay * 2, MAX_RETRY_DELAY
         );
     }
 }
 
 // Send a complete TCP message
-bool sendMessage(
-    int clientSocket,
-    const std::string& message
-) {
+bool sendMessage(int clientSocket,
+                 const std::string& message) {
     size_t totalSent = 0;
 
     while (totalSent < message.size()) {
@@ -107,11 +100,9 @@ bool sendMessage(
 }
 
 // Receive a complete acknowledgment
-bool receiveResponse(
-    int clientSocket,
-    std::string& pendingData,
-    std::string& response
-) {
+bool receiveResponse(int clientSocket,
+                     std::string& pendingData,
+                     std::string& response) {
     size_t position;
 
     while ((position = pendingData.find('\n'))
@@ -120,10 +111,7 @@ bool receiveResponse(
         char buffer[1024];
 
         ssize_t bytesReceived = recv(
-            clientSocket,
-            buffer,
-            sizeof(buffer),
-            0
+            clientSocket, buffer, sizeof(buffer), 0
         );
 
         if (bytesReceived == -1 && errno == EINTR) {
@@ -166,32 +154,47 @@ int main() {
             continue;
         }
 
-        message += '\n';
+        // Generate the ID once per message
+        std::string messageId =
+            Protocol::generateMessageId();
 
-        std::string response;
+        std::string formattedMessage =
+            Protocol::createMessage(messageId, message);
 
-        if (!sendMessage(clientSocket, message) ||
-            !receiveResponse(
-                clientSocket,
-                pendingData,
-                response
-            )) {
+        bool acknowledged = false;
 
-            std::cerr << "Connection lost\n";
-            std::cerr << "Message delivery unconfirmed\n";
+        // Retry the same message until acknowledged
+        while (!acknowledged) {
+            std::string response;
 
-            close(clientSocket);
-            pendingData.clear();
+            if (sendMessage(clientSocket, formattedMessage)
+                && receiveResponse(clientSocket,
+                                   pendingData, response)
+                && Protocol::isValidAcknowledgment(
+                       response, messageId)) {
 
-            clientSocket = reconnectToServer();
+                acknowledged = true;
 
-            std::cout << "Communication restored\n";
+                std::cout << "Message acknowledged: "
+                          << messageId << std::endl;
 
-            continue;
+            } else {
+                std::cerr
+                    << "Communication failed or invalid acknowledgment\n";
+
+                std::cerr
+                    << "Message retained for retransmission\n";
+
+                close(clientSocket);
+                pendingData.clear();
+
+                clientSocket = reconnectToServer();
+
+                std::cout << "Communication restored\n";
+                std::cout << "Retransmitting message: "
+                          << messageId << std::endl;
+            }
         }
-
-        std::cout << "Server response: "
-                  << response << std::endl;
     }
 
     close(clientSocket);
