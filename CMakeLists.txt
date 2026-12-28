@@ -13,12 +13,21 @@ add_executable(server
     src/database.cpp
 )
 
-add_executable(client src/client.cpp)
-add_executable(udp_client src/udp_client.cpp)
+add_executable(client
+    src/client.cpp
+    src/outbox.cpp
+)
+
+add_executable(udp_client
+    src/udp_client.cpp
+)
 
 target_link_libraries(server PRIVATE
     Threads::Threads
     SQLite::SQLite3
 )
 
-target_link_libraries(client PRIVATE Threads::Threads)
+target_link_libraries(client PRIVATE
+    Threads::Threads
+    SQLite::SQLite3
+)
