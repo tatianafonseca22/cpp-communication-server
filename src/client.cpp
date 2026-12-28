@@ -1,14 +1,16 @@
+
 #include <iostream>
 #include <string>
 #include <thread>
 #include <chrono>
 #include <algorithm>
 #include <cerrno>
+#include <exception>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <unistd.h>
-
 #include "protocol.hpp"
+#include "outbox.hpp"
 
 constexpr int PORT = 8080;
 constexpr int INITIAL_RETRY_DELAY = 1;
@@ -16,7 +18,6 @@ constexpr int MAX_RETRY_DELAY = 30;
 
 const std::string SERVER_IP = "127.0.0.1";
 
-// Create a socket and connect to the server
 int connectToServer() {
     int clientSocket = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -25,7 +26,6 @@ int connectToServer() {
     }
 
     sockaddr_in serverAddress{};
-
     serverAddress.sin_family = AF_INET;
     serverAddress.sin_port = htons(PORT);
 
@@ -45,7 +45,6 @@ int connectToServer() {
     return clientSocket;
 }
 
-// Retry connections using exponential backoff
 int reconnectToServer() {
     int retryDelay = INITIAL_RETRY_DELAY;
 
@@ -63,16 +62,13 @@ int reconnectToServer() {
                   << retryDelay << " seconds...\n";
 
         std::this_thread::sleep_for(
-            std::chrono::seconds(retryDelay)
-        );
+            std::chrono::seconds(retryDelay));
 
         retryDelay = std::min(
-            retryDelay * 2, MAX_RETRY_DELAY
-        );
+            retryDelay * 2, MAX_RETRY_DELAY);
     }
 }
 
-// Send a complete TCP message
 bool sendMessage(int clientSocket,
                  const std::string& message) {
     size_t totalSent = 0;
@@ -82,8 +78,7 @@ bool sendMessage(int clientSocket,
             clientSocket,
             message.data() + totalSent,
             message.size() - totalSent,
-            MSG_NOSIGNAL
-        );
+            MSG_NOSIGNAL);
 
         if (bytesSent == -1 && errno == EINTR) {
             continue;
@@ -99,7 +94,6 @@ bool sendMessage(int clientSocket,
     return true;
 }
 
-// Receive a complete acknowledgment
 bool receiveResponse(int clientSocket,
                      std::string& pendingData,
                      std::string& response) {
@@ -111,8 +105,7 @@ bool receiveResponse(int clientSocket,
         char buffer[1024];
 
         ssize_t bytesReceived = recv(
-            clientSocket, buffer, sizeof(buffer), 0
-        );
+            clientSocket, buffer, sizeof(buffer), 0);
 
         if (bytesReceived == -1 && errno == EINTR) {
             continue;
@@ -131,75 +124,124 @@ bool receiveResponse(int clientSocket,
     return true;
 }
 
-int main() {
-    int clientSocket = reconnectToServer();
+void deliverMessage(int& clientSocket,
+                    std::string& pendingData,
+                    Outbox& outbox,
+                    const PendingMessage& message) {
 
-    std::string message;
-    std::string pendingData;
-
-    std::cout << "Type exit to quit\n";
+    std::string formattedMessage =
+        Protocol::createMessage(
+            message.messageId, message.content);
 
     while (true) {
-        std::cout << "Enter message: ";
+        std::string response;
 
-        if (!std::getline(std::cin, message)) {
-            break;
+        if (sendMessage(clientSocket, formattedMessage) &&
+            receiveResponse(clientSocket,
+                            pendingData, response) &&
+            Protocol::isValidAcknowledgment(
+                response, message.messageId)) {
+
+            outbox.removeMessage(message.messageId);
+
+            std::cout << "Message acknowledged: "
+                      << message.messageId << std::endl;
+
+            std::cout << "Message removed from outbox\n";
+
+            return;
         }
 
-        if (message == "exit") {
-            break;
-        }
+        std::cerr << "Communication failed or invalid acknowledgment\n";
+        std::cerr << "Message retained in outbox\n";
 
-        if (message.empty()) {
-            continue;
-        }
+        close(clientSocket);
+        clientSocket = -1;
 
-        // Generate the ID once per message
-        std::string messageId =
-            Protocol::generateMessageId();
+        pendingData.clear();
 
-        std::string formattedMessage =
-            Protocol::createMessage(messageId, message);
+        clientSocket = reconnectToServer();
 
-        bool acknowledged = false;
-
-        // Retry the same message until acknowledged
-        while (!acknowledged) {
-            std::string response;
-
-            if (sendMessage(clientSocket, formattedMessage)
-                && receiveResponse(clientSocket,
-                                   pendingData, response)
-                && Protocol::isValidAcknowledgment(
-                       response, messageId)) {
-
-                acknowledged = true;
-
-                std::cout << "Message acknowledged: "
-                          << messageId << std::endl;
-
-            } else {
-                std::cerr
-                    << "Communication failed or invalid acknowledgment\n";
-
-                std::cerr
-                    << "Message retained for retransmission\n";
-
-                close(clientSocket);
-                pendingData.clear();
-
-                clientSocket = reconnectToServer();
-
-                std::cout << "Communication restored\n";
-                std::cout << "Retransmitting message: "
-                          << messageId << std::endl;
-            }
-        }
+        std::cout << "Communication restored\n";
+        std::cout << "Retransmitting message: "
+                  << message.messageId << std::endl;
     }
+}
 
-    close(clientSocket);
+int main() {
+    int clientSocket = -1;
 
-    std::cout << "Client stopped\n";
+    try {
+        Outbox outbox("outbox.db");
 
-    return 0;
+        auto pendingMessage = outbox.loadMessage();
+
+        if (pendingMessage.has_value()) {
+            std::cout << "Recovered pending message: "
+                      << pendingMessage->messageId << std::endl;
+        }
+
+        clientSocket = reconnectToServer();
+
+        std::string pendingData;
+        std::string message;
+
+        if (pendingMessage.has_value()) {
+            deliverMessage(
+                clientSocket,
+                pendingData,
+                outbox,
+                *pendingMessage);
+        }
+
+        std::cout << "Type exit to quit\n";
+
+        while (true) {
+            std::cout << "Enter message: ";
+
+            if (!std::getline(std::cin, message)) {
+                break;
+            }
+
+            if (message == "exit") {
+                break;
+            }
+
+            if (message.empty()) {
+                continue;
+            }
+
+            PendingMessage newMessage{
+                Protocol::generateMessageId(),
+                message
+            };
+
+            outbox.saveMessage(newMessage);
+
+            std::cout << "Message saved to outbox: "
+                      << newMessage.messageId << std::endl;
+
+            deliverMessage(
+                clientSocket,
+                pendingData,
+                outbox,
+                newMessage);
+        }
+
+        close(clientSocket);
+
+        std::cout << "Client stopped\n";
+
+        return 0;
+
+    } catch (const std::exception& error) {
+        if (clientSocket != -1) {
+            close(clientSocket);
+        }
+
+        std::cerr << "Client error: "
+                  << error.what() << std::endl;
+
+        return 1;
+    }
 }
