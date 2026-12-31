@@ -110,3 +110,9 @@ Database files are excluded from version control.
 - Each client process requires its own outbox database
 - No application-level acknowledgment timeout
 - Communication is not yet encrypted
+
+
+## Documentation
+
+- [Communication Protocol](docs/protocol.md)
+- [Testing and Verification](docs/testing.md)
